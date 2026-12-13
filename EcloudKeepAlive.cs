@@ -68,19 +68,53 @@ namespace EcloudKeepAlive
                 return;
             }
 
-            bool created;
-            using (var mutex = new System.Threading.Mutex(true, "EcloudKeepAlive.SingleInstance", out created))
+            bool boot = HasArgument("--boot");
+            using var instance = TryLock(boot ? "boot" : "desktop");
+            if (instance == null)
             {
-                if (!created)
-                {
+                if (!boot && !HasArgument("--startup"))
                     MessageBox.Show("移动云电脑保活工具已经在运行。", AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            if (boot)
+            {
+                if (DesktopRunning()) return;
+                using var worker = new MainForm(true);
+                Application.Run();
+                return;
+            }
+
+            // Hold the desktop lock while the background loop releases its client.
+            for (int i = 0; i < 100; i++)
+            {
+                if (!Locked("boot"))
+                {
+                    Application.Run(new MainForm(false));
                     return;
                 }
-
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new MainForm());
+                System.Threading.Thread.Sleep(100);
             }
+            MessageBox.Show("后台保活尚未退出，请稍后重新打开。", AppName);
+            Environment.ExitCode = 1;
+        }
+
+        internal static bool DesktopRunning() => Locked("desktop");
+
+        private static bool Locked(string name)
+        {
+            using var probe = TryLock(name);
+            return probe == null;
+        }
+
+        private static FileStream TryLock(string name)
+        {
+            var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EcloudKeepAlive");
+            Directory.CreateDirectory(directory);
+            try { return File.Open(Path.Combine(directory, name + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException ex) when ((ex.HResult & 0xffff) == 32) { return null; }
         }
 
         internal static bool HasArgument(string expected)
@@ -109,6 +143,7 @@ namespace EcloudKeepAlive
     {
         private const string DefaultClientPath = @"C:\Program Files (x86)\ecloud\CloudComputer\Ecloud Cloud Computer Application.exe";
         private const string LegacyRunKeyName = "EcloudKeepAlive";
+        private const string BootTaskName = "EcloudKeepAlive.Boot";
         private const string StartupTaskName = "EcloudKeepAlive.UnattendedStartup";
         private const string RegisterStartupTaskArgument = "--register-startup-task";
         private const string UnregisterStartupTaskArgument = "--unregister-startup-task";
@@ -174,8 +209,11 @@ namespace EcloudKeepAlive
             ref UserInfo1003 userInfo,
             out int parameterError);
 
-        public MainForm()
+        private readonly bool background;
+
+        public MainForm(bool background)
         {
+            this.background = background;
             settingsPath = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "EcloudKeepAlive",
@@ -190,11 +228,11 @@ namespace EcloudKeepAlive
 
             BuildUi();
             LoadSettings();
-            ConfigureTrayIcon();
+            if (!background) ConfigureTrayIcon();
 
             timer.Interval = 1000;
             timer.Tick += OnTimerTick;
-            WriteLog("程序启动，命令行启动模式：" + IsStartedFromWindowsStartup());
+            WriteLog(background ? "开机后台保活启动" : "程序启动，命令行启动模式：" + IsStartedFromWindowsStartup());
             RunStartupTasks();
 
             Shown += delegate
@@ -205,7 +243,7 @@ namespace EcloudKeepAlive
                 catch (Exception ex) { WriteLog("更新启动确认失败：" + ex.Message); }
             };
 
-            if (IsStartedFromWindowsStartup() || Program.HasArgument("--resume-keepalive"))
+            if (background || IsStartedFromWindowsStartup() || Program.HasArgument("--resume-keepalive"))
             {
                 StartKeepAlive(false);
             }
@@ -592,13 +630,13 @@ namespace EcloudKeepAlive
             };
             passwordCard.Controls.Add(passwordVisibilityButton, 2, 1);
 
-            autoChangePasswordCheckBox = CreateCheckBox("开机启动时自动设置当前用户密码", false);
+            autoChangePasswordCheckBox = CreateCheckBox("登录后自动设置当前用户密码", false);
             autoChangePasswordCheckBox.Margin = new Padding(0, 2, 0, 0);
             passwordCard.Controls.Add(autoChangePasswordCheckBox, 1, 2);
             passwordCard.SetColumnSpan(autoChangePasswordCheckBox, 2);
 
             var passwordActionPanel = CreateInlinePanel();
-            var registerTaskButton = CreateButton("立即注册到 Windows 计划任务中", 220, false);
+            var registerTaskButton = CreateButton("注册开机后台保活", 220, false);
             registerTaskButton.Margin = new Padding(0);
             registerTaskButton.Click += delegate { RegisterStartupTaskFromUi(); };
             passwordActionPanel.Controls.Add(registerTaskButton);
@@ -895,6 +933,18 @@ namespace EcloudKeepAlive
 
         private void OnTimerTick(object sender, EventArgs e)
         {
+            if (background && Program.DesktopRunning())
+            {
+                timer.Stop();
+                foreach (var client in pendingClientKills.Values)
+                {
+                    try { if (client != null && !client.HasExited) client.Kill(); }
+                    catch (Exception ex) { WriteLog("接管时结束后台客户端失败：" + ex.Message); }
+                }
+                WriteLog("桌面程序接管，后台保活退出。");
+                Application.ExitThread();
+                return;
+            }
             if (schedule.IsDue(Environment.TickCount64)) RunKeepAliveAttempt(false);
             else UpdateStatus(lastStatusMessage);
         }
@@ -938,7 +988,7 @@ namespace EcloudKeepAlive
                 {
                     FileName = clientPathTextBox.Text.Trim(),
                     WorkingDirectory = Path.GetDirectoryName(clientPathTextBox.Text.Trim()),
-                    UseShellExecute = true
+                    UseShellExecute = !background
                 };
                 var process = Process.Start(info);
                 ScheduleClientKill(process);
@@ -1051,6 +1101,8 @@ namespace EcloudKeepAlive
         {
             try
             {
+                using var current = Process.GetCurrentProcess();
+                if (process.SessionId != current.SessionId) return false;
                 var actualPath = process.MainModule.FileName;
                 return string.Equals(actualPath, expectedPath, StringComparison.OrdinalIgnoreCase);
             }
@@ -1375,8 +1427,9 @@ namespace EcloudKeepAlive
             if (settings.ContainsKey("FrpDirectory")) frpDirectoryTextBox.Text = settings["FrpDirectory"];
             if (settings.ContainsKey("AutoStartFrpc")) autoStartFrpcCheckBox.Checked = settings["AutoStartFrpc"] == "true";
             if (settings.ContainsKey("AutoChangePassword")) autoChangePasswordCheckBox.Checked = settings["AutoChangePassword"] == "true";
-            if (settings.ContainsKey("NewPasswordProtectedBase64")) newPasswordTextBox.Text = UnprotectPassword(settings["NewPasswordProtectedBase64"]);
+            if (!background && settings.ContainsKey("NewPasswordProtectedBase64")) newPasswordTextBox.Text = UnprotectPassword(settings["NewPasswordProtectedBase64"]);
 
+            if (background) { loadingSettings = false; return; }
             RemoveLegacyStartupEntry();
             startWithWindowsCheckBox.Checked = IsStartWithWindowsEnabled();
             lastStartupTaskStatus = GetStartupTaskStatus();
@@ -1410,6 +1463,7 @@ namespace EcloudKeepAlive
 
         private bool SaveSettings(bool showMessage = false)
         {
+            if (background) return true;
             string temporaryPath = null;
             try
             {
@@ -1489,10 +1543,10 @@ namespace EcloudKeepAlive
 
             RemoveLegacyStartupEntry();
             SetStartWithWindowsCheckbox(true);
-            lastStartupTaskStatus = "已注册，运行不限时，登录 Windows 后自动启用保活";
+            lastStartupTaskStatus = "已注册，开机后台运行，登录后托盘接管";
             UpdateStatus(lastStartupTaskStatus);
             MessageBox.Show(
-                "Windows 计划任务注册成功，运行时间不限。以后登录 Windows 时会自动启动本工具并启用保活，无需再次点击管理员授权。",
+                "开机后将自动在后台尝试保活，登录后由托盘接管。若移动云客户端需要交互桌面，登录前可能无法连接。",
                 Text,
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
@@ -1645,6 +1699,11 @@ namespace EcloudKeepAlive
                 action.Arguments = StartupArgument;
                 action.WorkingDirectory = Path.GetDirectoryName(executablePath);
 
+                dynamic boot = service.NewTask(0);
+                StartupTaskPolicy.ConfigureBoot(boot, userId, executablePath);
+                rootFolder.RegisterTaskDefinition(BootTaskName, boot, TaskCreateOrUpdate,
+                    userId, null, StartupTaskPolicy.S4U, null);
+
                 rootFolder.RegisterTaskDefinition(
                     StartupTaskName,
                     taskDefinition,
@@ -1675,9 +1734,10 @@ namespace EcloudKeepAlive
                     dynamic service = Activator.CreateInstance(serviceType);
                     service.Connect();
                     dynamic rootFolder = service.GetFolder("\\");
+                    foreach (var name in new[] { BootTaskName, StartupTaskName })
                     try
                     {
-                        rootFolder.DeleteTask(StartupTaskName, 0);
+                        rootFolder.DeleteTask(name, 0);
                     }
                     catch (COMException ex) when ((uint)ex.HResult == 0x80070002)
                     {
@@ -1707,8 +1767,12 @@ namespace EcloudKeepAlive
                 dynamic service = Activator.CreateInstance(serviceType);
                 service.Connect();
                 dynamic rootFolder = service.GetFolder("\\");
-                dynamic task = rootFolder.GetTask(StartupTaskName);
-                return task.Enabled;
+                foreach (var name in new[] { StartupTaskName, BootTaskName })
+                {
+                    try { if (rootFolder.GetTask(name).Enabled) return true; }
+                    catch (COMException ex) when ((uint)ex.HResult == 0x80070002) { }
+                }
+                return false;
             }
             catch
             {
@@ -1728,10 +1792,21 @@ namespace EcloudKeepAlive
                 if (!task.Enabled) return "任务已禁用，请重新注册";
                 string limit = task.Definition.Settings.ExecutionTimeLimit;
                 if (!StartupTaskPolicy.HasUnlimitedExecutionTime(limit))
-                    return "旧任务存在运行时限，请点击“立即注册到 Windows 计划任务中”更新";
+                    return "旧任务存在运行时限，请点击“注册开机后台保活”更新";
                 if (!string.Equals((string)task.Definition.Actions.Item(1).Path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
                     return "任务指向其他程序路径，请重新注册";
-                return "已注册，运行不限时（登录 Windows 时启动）";
+                dynamic boot;
+                try { boot = service.GetFolder("\\").GetTask(BootTaskName); }
+                catch { return "仅登录启动，请重新注册开机后台保活"; }
+                dynamic definition = boot.Definition;
+                if (!boot.Enabled || !definition.Triggers.Item(1).Enabled ||
+                    (int)definition.Triggers.Item(1).Type != StartupTaskPolicy.BootTrigger ||
+                    (int)definition.Principal.LogonType != StartupTaskPolicy.S4U ||
+                    !StartupTaskPolicy.HasUnlimitedExecutionTime((string)definition.Settings.ExecutionTimeLimit) ||
+                    (string)definition.Actions.Item(1).Arguments != "--boot" ||
+                    !string.Equals((string)definition.Actions.Item(1).Path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+                    return "开机任务配置异常，请重新注册";
+                return "已注册，运行不限时（开机后台运行，登录后托盘接管）";
             }
             catch { return "未注册或无法读取任务，请重新注册"; }
         }

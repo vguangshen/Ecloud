@@ -5,6 +5,23 @@ namespace EcloudKeepAlive
 {
     internal static class StartupTaskPolicy
     {
+        internal const int S4U = 2;
+        internal const int BootTrigger = 8;
+
+        internal static void ConfigureBoot(dynamic definition, string account, string path)
+        {
+            Configure(definition.Settings);
+            definition.RegistrationInfo.Description = "移动云电脑保活：开机后台运行，登录后交给托盘";
+            definition.Principal.UserId = account;
+            definition.Principal.LogonType = S4U;
+            definition.Principal.RunLevel = 0;
+            definition.Triggers.Create(BootTrigger).Enabled = true;
+            dynamic action = definition.Actions.Create(0);
+            action.Path = path;
+            action.WorkingDirectory = System.IO.Path.GetDirectoryName(path);
+            action.Arguments = "--boot";
+        }
+
         internal static void Configure(dynamic settings)
         {
             settings.Enabled = true;

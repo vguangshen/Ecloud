@@ -94,6 +94,12 @@ internal static class RegressionTests
             namespaces.AddNamespace("t", "http://schemas.microsoft.com/windows/2004/02/mit/task");
             var limit = xml.SelectSingleNode("/t:Task/t:Settings/t:ExecutionTimeLimit", namespaces);
             Check(limit != null && StartupTaskPolicy.HasUnlimitedExecutionTime(limit.InnerText), "Serialized Windows task is still time-limited.");
+            StartupTaskPolicy.ConfigureBoot(definition, Environment.UserDomainName + "\\" + Environment.UserName, Environment.ProcessPath);
+            xml.LoadXml((string)definition.XmlText);
+            Check(xml.SelectSingleNode("//t:BootTrigger", namespaces) != null, "Missing boot trigger.");
+            Check(xml.SelectSingleNode("//t:LogonTrigger", namespaces) == null, "Boot depends on logon.");
+            Check(xml.SelectSingleNode("//t:LogonType", namespaces)?.InnerText == "S4U", "Boot needs credentials or an interactive session.");
+            Check(xml.SelectSingleNode("//t:Arguments", namespaces)?.InnerText == "--boot", "Wrong background action.");
             // Deliberately never register or run a task on the CI host.
         }
         finally
